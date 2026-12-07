@@ -1,57 +1,42 @@
-# Standard self-host path: copy .env.example → .env, fill it in, then
-#   docker compose up -d
-# Nothing here needs editing — everything tunable lives in .env
-# (COMPOSE_PROFILES picks the ingress; see "Bring your own reverse proxy"
-# in README.md for the docker-compose.override.yml pattern).
-#
-# Synology/DSM hosts: use deploy/deploy.sh instead — DSM's firewall drops
-# egress from compose-created custom bridge networks (see deploy/README.md).
+# Reference deployment: one hardened container, no ingress of its own.
+# Put a TLS reverse proxy in front of 127.0.0.1:8000 (Atlas uses Caddy).
+# Secrets come from files (GITHUB_TOKEN_FILE, GITHUB_OAUTH_CLIENT_SECRET_FILE),
+# never from the environment of this file.
 services:
-  mcp-server:
-    image: ${IMAGE:-ghcr.io/johnhringiv/notes-mcp:latest}
+  notes-mcp:
+    image: ${IMAGE:-notes-mcp:local}
     build: .
     container_name: notes-mcp
     restart: unless-stopped
-    mem_limit: 2g
+    read_only: true
+    tmpfs:
+      - /tmp:rw,exec,nosuid,nodev,size=16m
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 512m
+    pids_limit: 128
+    cpus: 1.0
     environment:
       NOTES_REPO_URL: ${NOTES_REPO_URL:?set in .env}
       NOTES_REPO_BRANCH: ${NOTES_REPO_BRANCH:-main}
-      GITHUB_TOKEN: ${GITHUB_TOKEN:?set in .env}
+      GITHUB_TOKEN_FILE: /run/secrets/github_token
       PUBLIC_URL: ${PUBLIC_URL:?set in .env}
+      OWNER_GITHUB_LOGIN: ${OWNER_GITHUB_LOGIN:?set in .env}
+      WRITE_PATHS: ${WRITE_PATHS:-notes}
       GITHUB_OAUTH_CLIENT_ID: ${GITHUB_OAUTH_CLIENT_ID:?set in .env}
-      GITHUB_OAUTH_CLIENT_SECRET: ${GITHUB_OAUTH_CLIENT_SECRET:?set in .env}
-      ADMIN_USERS: ${ADMIN_USERS:-}
-      GITHUB_ALLOWED_LOGIN: ${GITHUB_ALLOWED_LOGIN:-}
+      GITHUB_OAUTH_CLIENT_SECRET_FILE: /run/secrets/github_oauth_client_secret
       LOG_LEVEL: ${LOG_LEVEL:-info}
+    secrets:
+      - github_token
+      - github_oauth_client_secret
     volumes:
-      - notes-repo:/repo
-      - oauth-state:/data
-    networks:
-      - mcp
-    # No published ports: ingress (cloudflared, or your own reverse proxy
-    # added via an override file) is the only way in.
+      - ${REPO_DIR:?set in .env}:/repo
+      - ${STATE_DIR:?set in .env}:/data
+    ports:
+      - "127.0.0.1:8000:8000"
 
-  # Default ingress; enabled by COMPOSE_PROFILES=cloudflared in .env.
-  # Using your own reverse proxy instead: set COMPOSE_PROFILES= (empty) and
-  # publish the server port with a docker-compose.override.yml (README.md).
-  cloudflared:
-    image: cloudflare/cloudflared:latest
-    container_name: cloudflared
-    restart: unless-stopped
-    profiles:
-      - cloudflared
-    command: tunnel --no-autoupdate run
-    environment:
-      # :- not :? — compose interpolates this file even when the profile is off
-      TUNNEL_TOKEN: ${TUNNEL_TOKEN:-}
-    networks:
-      - mcp
-    depends_on:
-      - mcp-server
-
-volumes:
-  notes-repo:
-  oauth-state:
-
-networks:
-  mcp:
+secrets:
+  github_token:
+    file: ${SECRETS_DIR:?set in .env}/github_token
+  github_oauth_client_secret:
+    file: ${SECRETS_DIR:?set in .env}/github_oauth_client_secret

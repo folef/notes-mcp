@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from notes_mcp.notes import NotesStore
-from notes_mcp.resources import add_resource, list_resources, read_resource
+from notes_mcp.resources import list_resources, read_resource
 
 
 def seed_resource(store: NotesStore, body: str = "") -> None:
@@ -13,7 +13,13 @@ def seed_resource(store: NotesStore, body: str = "") -> None:
         "---\ntitle: Austral Spec\nsource: https://austral-lang.org/spec\n"
         "retrieved: 2026-07-06\nfidelity: verbatim\n---\n\n# Austral Spec\n\n" + body
     )
-    assert add_resource(store, "maeve/austral-spec.md", content)["status"] == "added"
+    write_resource(store, "maeve/austral-spec.md", content)
+
+
+def write_resource(store: NotesStore, resource_id: str, content: str) -> None:
+    path = store.repo_path / "resources" / resource_id
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content if content.endswith("\n") else content + "\n")
 
 
 def test_add_list_roundtrip(store: NotesStore) -> None:
@@ -28,40 +34,16 @@ def test_add_list_roundtrip(store: NotesStore) -> None:
     assert entry["retrieved"] == "2026-07-06"
 
 
-def test_append_chunks_and_total_lines(store: NotesStore, repo: Path) -> None:
-    seed_resource(store)
-    r1 = add_resource(
-        store, "maeve/austral-spec.md", "chunk two line 1\nchunk two line 2", append=True
-    )
-    assert r1["status"] == "appended"
-    r2 = add_resource(store, "maeve/austral-spec.md", "chunk three", append=True)
-    assert r2["total_lines"] == r1["total_lines"] + 1
-    text = (repo / "resources" / "maeve" / "austral-spec.md").read_text()
-    assert text.endswith("chunk two line 1\nchunk two line 2\nchunk three\n")
-
-
-def test_replace_without_append(store: NotesStore, repo: Path) -> None:
-    seed_resource(store)
-    result = add_resource(store, "maeve/austral-spec.md", "fresh content")
-    assert result["status"] == "updated"
-    assert (repo / "resources" / "maeve" / "austral-spec.md").read_text() == "fresh content\n"
-
-
-def test_append_requires_existing(store: NotesStore) -> None:
-    assert add_resource(store, "maeve/nope.md", "x", append=True)["error"] == "resource_not_found"
-
-
 def test_validation(store: NotesStore) -> None:
-    assert add_resource(store, "../evil.md", "x")["error"] == "invalid_resource_id"
-    assert add_resource(store, "maeve/spec.pdf", "x")["error"] == "invalid_resource_id"
-    assert add_resource(store, ".hidden/spec.md", "x")["error"] == "invalid_resource_id"
-    assert add_resource(store, "maeve/spec.md", "  ")["error"] == "invalid_content"
+    assert read_resource(store, "../evil.md")["error"] == "invalid_resource_id"
+    assert read_resource(store, "maeve/spec.pdf")["error"] == "invalid_resource_id"
+    assert read_resource(store, ".hidden/spec.md")["error"] == "invalid_resource_id"
     assert read_resource(store, "maeve/ghost.md")["error"] == "resource_not_found"
 
 
 def test_read_resource_paging(store: NotesStore) -> None:
     body = "\n".join(f"line {i}" for i in range(1, 501))
-    add_resource(store, "book.md", body)
+    write_resource(store, "book.md", body)
     page = read_resource(store, "book.md", start_line=101, limit=50)
     assert page["start_line"] == 101 and page["end_line"] == 150
     assert page["total_lines"] == 500
@@ -79,7 +61,6 @@ def test_resources_are_not_notes(store: NotesStore) -> None:
 def test_reserved_dir_blocks_note_tools(store: NotesStore) -> None:
     assert store.create_note("resources/x", "X")["error"] == "invalid_note_id"
     assert store.create_note("resources/x.md", "X")["error"] == "invalid_note_id"
-    assert store.move_note("bikepacking-gear", "resources/gear")["error"] == "invalid_note_id"
 
 
 def test_search_attributes_resources(store: NotesStore) -> None:

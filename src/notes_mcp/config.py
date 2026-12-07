@@ -53,17 +53,17 @@ class Settings:
     host: str
     port: int
     log_level: str
-    script_timeout_default: int
-    script_timeout_max: int
-    public_url: str | None
-    admin_users: tuple[str, ...]
-    github_oauth_client_id: str | None
-    github_oauth_client_secret: str | None
+    public_url: str
+    owner_login: str
+    write_paths: tuple[str, ...]
+    github_oauth_client_id: str
+    github_oauth_client_secret: str
     oauth_state_dir: Path
 
     @property
-    def auth_enabled(self) -> bool:
-        return self.public_url is not None
+    def resource_url(self) -> str:
+        """The MCP endpoint: tokens are bound to it (RFC 8707 audience)."""
+        return f"{self.public_url}/mcp"
 
     @classmethod
     def from_env(cls) -> Settings:
@@ -72,32 +72,32 @@ class Settings:
         log_level = os.environ.get("LOG_LEVEL", "info").lower()
 
         port = _int_env("MCP_PORT", 8000)
-        script_timeout_default = _int_env("SCRIPT_TIMEOUT_DEFAULT", 60)
-        script_timeout_max = _int_env("SCRIPT_TIMEOUT_MAX", 300)
 
         if log_level not in {"debug", "info", "warning", "error"}:
             raise ConfigError(
                 f"LOG_LEVEL must be one of debug/info/warning/error, got {log_level!r}"
             )
 
-        public_url = (os.environ.get("PUBLIC_URL") or "").rstrip("/") or None
-        # GITHUB_ALLOWED_LOGIN is the pre-multi-user spelling; still honored.
-        raw_admins = os.environ.get("ADMIN_USERS") or os.environ.get("GITHUB_ALLOWED_LOGIN") or ""
-        admin_users = tuple(u.strip().lower() for u in raw_admins.split(",") if u.strip())
-        gh_client_id = os.environ.get("GITHUB_OAUTH_CLIENT_ID") or None
-        gh_oauth_secret = _secret_env("GITHUB_OAUTH_CLIENT_SECRET")
-        if public_url:
-            required = {
-                "GITHUB_OAUTH_CLIENT_ID": gh_client_id,
-                "GITHUB_OAUTH_CLIENT_SECRET(_FILE)": gh_oauth_secret,
-                "ADMIN_USERS": ",".join(admin_users) or None,
-            }
-            if missing := [name for name, value in required.items() if not value]:
-                raise ConfigError(
-                    f"PUBLIC_URL is set (auth enabled) but {' / '.join(missing)} missing"
-                )
-        elif gh_client_id or gh_oauth_secret:
-            raise ConfigError("GITHUB_OAUTH_* set but PUBLIC_URL is missing")
+        # Auth is mandatory: there is no unauthenticated mode to fall into.
+        public_url = (os.environ.get("PUBLIC_URL") or "").rstrip("/")
+        owner_login = (os.environ.get("OWNER_GITHUB_LOGIN") or "").strip().lower()
+        gh_client_id = os.environ.get("GITHUB_OAUTH_CLIENT_ID") or ""
+        gh_oauth_secret = _secret_env("GITHUB_OAUTH_CLIENT_SECRET") or ""
+        required = {
+            "PUBLIC_URL": public_url,
+            "OWNER_GITHUB_LOGIN": owner_login,
+            "GITHUB_OAUTH_CLIENT_ID": gh_client_id,
+            "GITHUB_OAUTH_CLIENT_SECRET(_FILE)": gh_oauth_secret,
+        }
+        if missing := [name for name, value in required.items() if not value]:
+            raise ConfigError(f"missing required configuration: {' / '.join(missing)}")
+        if "," in owner_login:
+            raise ConfigError("OWNER_GITHUB_LOGIN takes exactly one GitHub login")
+        write_paths = tuple(
+            p.strip().strip("/") for p in os.environ.get("WRITE_PATHS", "notes").split(",")
+        )
+        if not all(write_paths) or any(p in ("*", "**") or ".." in p for p in write_paths):
+            raise ConfigError("WRITE_PATHS must list repo folders, e.g. notes or notes,journal")
 
         return cls(
             notes_repo_path=repo_path,
@@ -111,10 +111,9 @@ class Settings:
             host=host,
             port=port,
             log_level=log_level,
-            script_timeout_default=script_timeout_default,
-            script_timeout_max=script_timeout_max,
             public_url=public_url,
-            admin_users=admin_users,
+            owner_login=owner_login,
+            write_paths=write_paths,
             github_oauth_client_id=gh_client_id,
             github_oauth_client_secret=gh_oauth_secret,
             oauth_state_dir=Path(os.environ.get("OAUTH_STATE_DIR", "/data")),

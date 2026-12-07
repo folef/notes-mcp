@@ -23,7 +23,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from notes_mcp.formatting import format_markdown
 from notes_mcp.notes import NotesStore
 
 logger = logging.getLogger("notes_mcp.git")
@@ -261,23 +260,6 @@ class GitOps:
             )
         return entries
 
-    def restore_file(self, commit: str, path: str) -> dict[str, Any] | None:
-        """Check out `path` as it was at `commit` (staged, uncommitted).
-
-        Returns a structured error dict on failure, None on success.
-        """
-        if not self.enabled:
-            return {"error": "git_error", "details": {"message": "not a git repository"}}
-        if self._run("rev-parse", "--verify", f"{commit}^{{commit}}").returncode != 0:
-            return {"error": "invalid_commit", "details": {"commit": commit}}
-        result = self._run("checkout", commit, "--", path)
-        if result.returncode != 0:
-            return {
-                "error": "restore_failed",
-                "details": {"commit": commit, "stderr": result.stderr.strip()[:500]},
-            }
-        return None
-
     def hard_reset_if_dirty(self) -> bool:
         """Reset a dirty tree to HEAD (startup recovery). Returns True if reset."""
         if not self.enabled:
@@ -300,28 +282,17 @@ def write_flow(
     mutate: Callable[[], dict[str, Any]],
     commit_paths: Callable[[dict[str, Any]], list[str]],
     message: Callable[[dict[str, Any]], str],
-    formatter: str | None = None,
-    format_markdown_files: bool = True,
     author: tuple[str, str] | None = None,
 ) -> dict[str, Any]:
-    """pull → mutate → format markdown → commit/push.
-
-    Caller must hold the process write lock. Formatting is best-effort and
-    runs on the changed .md files only, so committed markdown matches the
-    notes repo's prettier style (its pre-commit hook can't fire here).
-    """
+    """pull → mutate → commit/push. Caller must hold the process write lock."""
     try:
         git_ops.pull()
         store.refresh_all_updated_at()
         result = mutate()
         if "error" in result:
             return result
-        paths = commit_paths(result)
-        formatted = (
-            format_markdown(git_ops.repo_path, paths, formatter) if format_markdown_files else False
-        )
-        git_result = git_ops.commit_and_push(paths, message(result), author)
-        return {**result, "git": {**git_result, "formatted": formatted}}
+        git_result = git_ops.commit_and_push(commit_paths(result), message(result), author)
+        return {**result, "git": git_result}
     except GitError as exc:
         # The tool-call log line only carries the status; record the git
         # stderr here so failures are diagnosable from docker logs.

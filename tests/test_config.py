@@ -47,46 +47,60 @@ def test_secret_env_missing_or_bad_file(monkeypatch: pytest.MonkeyPatch, tmp_pat
 
 AUTH_VARS = (
     "PUBLIC_URL",
-    "ADMIN_USERS",
-    "GITHUB_ALLOWED_LOGIN",
+    "OWNER_GITHUB_LOGIN",
+    "WRITE_PATHS",
     "GITHUB_OAUTH_CLIENT_ID",
     "GITHUB_OAUTH_CLIENT_SECRET",
     "GITHUB_OAUTH_CLIENT_SECRET_FILE",
 )
 
 
-def test_auth_env_must_be_complete(monkeypatch: pytest.MonkeyPatch) -> None:
+def _clear(monkeypatch: pytest.MonkeyPatch) -> None:
     for var in (*AUTH_VARS, "GITHUB_TOKEN", "GITHUB_TOKEN_FILE"):
         monkeypatch.delenv(var, raising=False)
-    monkeypatch.setenv("PUBLIC_URL", "https://mcp.example.com")
-    with pytest.raises(ConfigError, match="GITHUB_OAUTH_CLIENT_ID"):
-        Settings.from_env()
+
+
+def _complete(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PUBLIC_URL", "https://atlas.example.com/")
+    monkeypatch.setenv("OWNER_GITHUB_LOGIN", "Alice")
     monkeypatch.setenv("GITHUB_OAUTH_CLIENT_ID", "cid")
     monkeypatch.setenv("GITHUB_OAUTH_CLIENT_SECRET", "shh")
-    with pytest.raises(ConfigError, match="ADMIN_USERS"):
-        Settings.from_env()
-    monkeypatch.setenv("ADMIN_USERS", "Alice, bob ,")
-    settings = Settings.from_env()
-    assert settings.auth_enabled
-    assert settings.github_oauth_client_secret == "shh"
-    assert settings.admin_users == ("alice", "bob")
 
 
-def test_legacy_github_allowed_login_still_works(monkeypatch: pytest.MonkeyPatch) -> None:
-    for var in AUTH_VARS:
-        monkeypatch.delenv(var, raising=False)
-    monkeypatch.setenv("PUBLIC_URL", "https://mcp.example.com")
-    monkeypatch.setenv("GITHUB_OAUTH_CLIENT_ID", "cid")
-    monkeypatch.setenv("GITHUB_OAUTH_CLIENT_SECRET", "shh")
-    monkeypatch.setenv("GITHUB_ALLOWED_LOGIN", "alice")
-    assert Settings.from_env().admin_users == ("alice",)
-
-
-def test_oauth_without_public_url_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
-    for var in AUTH_VARS:
-        monkeypatch.delenv(var, raising=False)
-    monkeypatch.setenv("GITHUB_OAUTH_CLIENT_ID", "cid")
+def test_auth_is_mandatory(monkeypatch: pytest.MonkeyPatch) -> None:
+    _clear(monkeypatch)
     with pytest.raises(ConfigError, match="PUBLIC_URL"):
+        Settings.from_env()
+    _complete(monkeypatch)
+    monkeypatch.delenv("OWNER_GITHUB_LOGIN")
+    with pytest.raises(ConfigError, match="OWNER_GITHUB_LOGIN"):
+        Settings.from_env()
+
+
+def test_complete_config(monkeypatch: pytest.MonkeyPatch) -> None:
+    _clear(monkeypatch)
+    _complete(monkeypatch)
+    settings = Settings.from_env()
+    assert settings.owner_login == "alice"
+    assert settings.resource_url == "https://atlas.example.com/mcp"
+    assert settings.write_paths == ("notes",)
+    assert settings.github_oauth_client_secret == "shh"
+
+
+def test_exactly_one_owner(monkeypatch: pytest.MonkeyPatch) -> None:
+    _clear(monkeypatch)
+    _complete(monkeypatch)
+    monkeypatch.setenv("OWNER_GITHUB_LOGIN", "alice,bob")
+    with pytest.raises(ConfigError, match="exactly one"):
+        Settings.from_env()
+
+
+@pytest.mark.parametrize("value", ["**", "notes,", "../etc", "*"])
+def test_write_paths_must_be_folders(monkeypatch: pytest.MonkeyPatch, value: str) -> None:
+    _clear(monkeypatch)
+    _complete(monkeypatch)
+    monkeypatch.setenv("WRITE_PATHS", value)
+    with pytest.raises(ConfigError, match="WRITE_PATHS"):
         Settings.from_env()
 
 

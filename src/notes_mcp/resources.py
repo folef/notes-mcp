@@ -2,10 +2,9 @@
 
 Resources live under a top-level ``resources/`` directory (e.g.
 ``resources/maeve/austral-spec.md``). They differ from notes in kind:
-imported rather than authored, replaced wholesale rather than edited,
-excluded from note listings, and read in ranges (a dumped book must never
-be returned whole). Text-only by construction — ``add_resource`` accepts a
-string, which keeps the repo greppable and small.
+imported rather than authored, excluded from note listings, and read in
+ranges (a dumped book must never be returned whole). This server only reads
+them; they are added to the repo by other means.
 
 The future semantic layer indexes resources by default (being findable is
 their whole job) and notes only when opted in via ``index: true``
@@ -21,7 +20,6 @@ from notes_mcp.errors import error
 from notes_mcp.notes import NotesStore, _first_h1, split_frontmatter
 
 RESOURCES_DIR = "resources"
-MAX_RESOURCE_BYTES = 20 * 1024 * 1024
 READ_DEFAULT_LINES = 200
 READ_MAX_LINES = 2000
 
@@ -77,49 +75,6 @@ def list_resources(store: NotesStore) -> dict[str, Any]:
             }
         )
     return {"resources": resources}
-
-
-def add_resource(
-    store: NotesStore, resource_id: str, content: str, append: bool = False
-) -> dict[str, Any]:
-    """Create/replace a resource, or append a chunk to one.
-
-    Documents longer than the model can faithfully reproduce in one tool
-    call arrive as a create followed by appends (see the resource-ingestion
-    skill). The response reports total_lines so the sender can verify the
-    transfer.
-    """
-    if err := validate_resource_id(resource_id):
-        return err
-    if not content.strip():
-        return error("invalid_content", reason="content is empty")
-    path = store.repo_path / RESOURCES_DIR / resource_id
-    if append and not path.is_file():
-        return error(
-            "resource_not_found",
-            resource_id=resource_id,
-            reason="append requires an existing resource; create it first",
-        )
-    existed = path.is_file()
-    if not content.endswith("\n"):
-        content += "\n"
-    new_size = len(content.encode()) + (path.stat().st_size if append else 0)
-    if new_size > MAX_RESOURCE_BYTES:
-        return error("file_too_large", size=new_size, max_bytes=MAX_RESOURCE_BYTES)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if append:
-        with path.open("a", encoding="utf-8") as fh:
-            fh.write(content)
-    else:
-        path.write_text(content, encoding="utf-8")
-    store.invalidate_updated_at(f"{RESOURCES_DIR}/{resource_id}")
-    total_lines = sum(1 for _ in path.open(encoding="utf-8", errors="replace"))
-    return {
-        "status": "appended" if append else ("updated" if existed else "added"),
-        "resource_id": resource_id,
-        "size": path.stat().st_size,
-        "total_lines": total_lines,
-    }
 
 
 def read_resource(

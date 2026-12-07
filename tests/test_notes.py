@@ -337,10 +337,8 @@ def test_search_resolves_file_note_ids(store: NotesStore, repo: Path) -> None:
 
 
 def test_file_notes_reject_folder_only_operations(store: NotesStore, repo: Path) -> None:
-    from notes_mcp.files import add_file_to_note
-    from notes_mcp.scripts import list_scripts
+    from notes_mcp.files import read_note_file
 
     file_note_fixture(repo)
-    result = add_file_to_note(store, "maeve/maeve.md", "x.csv", "YQ==")
+    result = read_note_file(store, "maeve/maeve.md", "x.csv")
     assert result["error"] == "not_a_folder_note"
-    assert list_scripts(store, "maeve/maeve.md") == {"scripts": []}

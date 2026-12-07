@@ -1,36 +1,23 @@
-"""Server-side OAuth 2.1 for the Claude connector, plus admin web sessions.
+"""Server-side OAuth 2.1 for the Claude connector, for a single owner.
 
-Why not delegate auth entirely (e.g. Cloudflare Access Managed OAuth)?
-Access returns its 401 without `WWW-Authenticate`, and the claude.ai
-web/mobile connector dies at Connect (anthropics/claude-ai-mcp#410,
-closed not-planned). So this server IS the OAuth authorization server.
-The MCP SDK supplies the endpoints
-(metadata, DCR, /authorize, /token, PKCE S256 verification, and the 401 with
+The MCP SDK supplies the endpoints (metadata, DCR, /authorize, /token, PKCE
+S256 verification, redirect-URI checks, and the 401 with
 `WWW-Authenticate: Bearer resource_metadata=...`); this module supplies the
 provider behind them.
 
-Flow: Claude registers via DCR → /authorize sends the browser to our login
-page (/auth/login) → the person either signs in with GitHub (→ /auth/callback)
-or enters an access code an admin gave them (→ /auth/code) → members.py maps
-that to a principal or refuses → we issue our authorization code → the SDK's
-/token exchanges it (verifying PKCE) for JWTs we mint.
+Flow: Claude registers via DCR → /authorize sends the browser straight to
+GitHub → /auth/callback → owner.py accepts only the pinned owner → we issue
+our authorization code → the SDK's /token exchanges it (verifying PKCE) for
+JWTs we mint. The GitHub token is used once to read the user id and dropped.
 
-Tokens are stateless HS256 JWTs signed with a secret persisted in the state
-dir, so access survives container restarts. A token's `sub` names the
-principal and `gen` the member generation; every use re-resolves them, so
-revoking a member, replacing their code or dropping an admin from
-ADMIN_USERS takes effect on the next request. Client registrations persist;
-pending logins and issued codes are in-memory only (they live for minutes).
-
-The admin page reuses the GitHub leg: /admin/login starts a pending login
-of purpose "admin", and the callback answers it with a session cookie (its
-own JWT type, 8 h) instead of an authorization code.
+Tokens are HS256 JWTs signed with a secret persisted in the state dir and
+bound to this server: `aud` is the MCP resource URL (RFC 8707), and a
+client asking for any other resource is refused. Refresh tokens rotate: each
+is single-use, and presenting a used one again revokes every session.
 """
 
 from __future__ import annotations
 
-import hashlib
-import hmac
 import json
 import logging
 import secrets
@@ -38,7 +25,7 @@ import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 
 import httpx
 import jwt
@@ -46,6 +33,7 @@ from mcp.server.auth.provider import (
     AccessToken,
     AuthorizationCode,
     AuthorizationParams,
+    AuthorizeError,
     RefreshToken,
     RegistrationError,
     TokenError,
@@ -53,21 +41,21 @@ from mcp.server.auth.provider import (
 )
 from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
 
-from notes_mcp.members import GitHubUser, MemberStore
+from notes_mcp.owner import GitHubUser, Owner
 
 logger = logging.getLogger("notes_mcp.auth")
 
-ACCESS_TOKEN_TTL = 3600  # 1 hour
-REFRESH_TOKEN_TTL = 30 * 24 * 3600  # 30 days
-ADMIN_SESSION_TTL = 8 * 3600
+ACCESS_TOKEN_TTL = 15 * 60
+REFRESH_TOKEN_TTL = 14 * 24 * 3600
 AUTH_CODE_TTL = 300
 PENDING_STATE_TTL = 600
-MAX_CODE_ATTEMPTS = 5  # per pending login; codes are unguessable anyway
+# A refresh token seen again within this window is refused without revoking
+# everything: a client retrying one refresh is not an attacker.
+REFRESH_REUSE_GRACE = 30
 SCOPES = ["notes"]
-# DCR is unauthenticated by spec; a registration grants nothing without an
-# allowed login, so this cap only bounds state bloat from bots. If bots ever
-# fill it and a legitimate reconnect is blocked, delete
-# <state_dir>/clients.json and restart.
+# DCR is unauthenticated by spec; a registration grants nothing without the
+# owner's login, so this cap only bounds state bloat. If it is ever full,
+# delete <state_dir>/clients.json and restart.
 MAX_CLIENTS: int = 50  # tests shrink this; annotate so it isn't Literal[50]
 
 GITHUB_AUTHORIZE_URL = "https://github.com/login/oauth/authorize"
@@ -81,6 +69,10 @@ def _cid(client: OAuthClientInformationFull) -> str:
     return client.client_id
 
 
+def _same_resource(a: str, b: str) -> bool:
+    return a.rstrip("/") == b.rstrip("/")
+
+
 class CallbackError(Exception):
     """Raised during login; message is safe to show in the browser."""
 
@@ -90,7 +82,7 @@ class CallbackError(Exception):
 
 
 class GitHubUpstream:
-    """GitHub OAuth app: authenticates people and looks up accounts by name."""
+    """GitHub OAuth app: authenticates the person signing in."""
 
     def __init__(
         self,
@@ -104,9 +96,6 @@ class GitHubUpstream:
         self.callback_url = callback_url
         self._transport = transport
 
-    def _client(self) -> httpx.AsyncClient:
-        return httpx.AsyncClient(timeout=15, transport=self._transport)
-
     def authorize_url(self, state: str) -> str:
         return construct_redirect_uri(
             GITHUB_AUTHORIZE_URL,
@@ -116,16 +105,9 @@ class GitHubUpstream:
             scope="read:user",
         )
 
-    @staticmethod
-    def _user(data: dict[str, Any]) -> GitHubUser:
-        user_id, login = data.get("id"), data.get("login")
-        if not isinstance(user_id, int) or not isinstance(login, str):
-            raise CallbackError("GitHub did not return a user id and login", status=502)
-        return GitHubUser(id=user_id, login=login)
-
     async def identify(self, code: str) -> GitHubUser:
         """Exchange the authorization code; return who logged in."""
-        async with self._client() as client:
+        async with httpx.AsyncClient(timeout=15, transport=self._transport) as client:
             token_resp = await client.post(
                 GITHUB_TOKEN_URL,
                 headers={"Accept": "application/json"},
@@ -145,35 +127,18 @@ class GitHubUpstream:
                 headers={"Authorization": f"Bearer {gh_token}", "Accept": "application/json"},
             )
             user_resp.raise_for_status()
-            return self._user(user_resp.json())
-
-    async def lookup(self, login: str) -> GitHubUser | None:
-        """Resolve a username to its account (the admin page pins the id)."""
-        async with self._client() as client:
-            resp = await client.get(
-                f"{GITHUB_API}/users/{login}", headers={"Accept": "application/json"}
-            )
-        if resp.status_code == 404:
-            return None
-        resp.raise_for_status()
-        return self._user(resp.json())
+        data = user_resp.json()
+        user_id, login = data.get("id"), data.get("login")
+        if not isinstance(user_id, int) or not isinstance(login, str):
+            raise CallbackError("GitHub did not return a user id and login", status=502)
+        return GitHubUser(id=user_id, login=login)
 
 
 @dataclass
 class _PendingAuth:
-    purpose: Literal["mcp", "admin"]
-    client_id: str | None = None
-    params: AuthorizationParams | None = None
-    code_attempts: int = 0
+    client_id: str
+    params: AuthorizationParams
     created_at: float = field(default_factory=time.monotonic)
-
-
-@dataclass(frozen=True)
-class CallbackResult:
-    """Where the browser goes next, plus an admin session to set, if any."""
-
-    redirect_url: str
-    admin_session: str | None = None
 
 
 def callback_url(issuer_url: str) -> str:
@@ -181,33 +146,35 @@ def callback_url(issuer_url: str) -> str:
 
 
 class NotesOAuthProvider:
-    """OAuthAuthorizationServerProvider backed by members.py."""
+    """OAuthAuthorizationServerProvider for the single owner."""
 
     def __init__(
         self,
         *,
         issuer_url: str,
+        resource_url: str,
         upstream: GitHubUpstream,
-        members: MemberStore,
+        owner: Owner,
         state_dir: Path,
     ) -> None:
         self.issuer_url = issuer_url.rstrip("/")
+        self.resource_url = resource_url.rstrip("/")
         self.upstream = upstream
-        self.members = members
+        self.owner = owner
         self.state_dir = state_dir
 
         self._pending: dict[str, _PendingAuth] = {}
         self._codes: dict[str, AuthorizationCode] = {}
         self._clients: dict[str, OAuthClientInformationFull] = {}
-        # The upstream identity exchange, as a swappable attribute so tests
-        # can substitute a fake without monkey-patching a bound method.
+        # Swappable so tests can substitute a fake without monkey-patching.
         self.identify: Callable[[str], Awaitable[GitHubUser]] = upstream.identify
-        self.lookup: Callable[[str], Awaitable[GitHubUser | None]] = upstream.lookup
 
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self._secret = self._load_or_create_secret()
         self._clients_file = self.state_dir / "clients.json"
+        self._used_refresh_file = self.state_dir / "used_refresh.json"
         self._load_clients()
+        self._used_refresh: dict[str, list[float]] = self._load_used_refresh()
 
     # ------------------------------------------------------------------
     # persistence
@@ -239,15 +206,31 @@ class NotesOAuthProvider:
         data = {cid: c.model_dump(mode="json") for cid, c in self._clients.items()}
         self._clients_file.write_text(json.dumps(data, indent=2))
 
+    def _load_used_refresh(self) -> dict[str, list[float]]:
+        """jti → [token expiry, first use]; pruned once the token has expired."""
+        if not self._used_refresh_file.is_file():
+            return {}
+        try:
+            raw: dict[str, list[float]] = json.loads(self._used_refresh_file.read_text())
+            return raw
+        except json.JSONDecodeError:
+            return {}
+
+    def _save_used_refresh(self) -> None:
+        now = time.time()
+        self._used_refresh = {j: v for j, v in self._used_refresh.items() if v[0] > now}
+        self._used_refresh_file.write_text(json.dumps(self._used_refresh))
+        self._used_refresh_file.chmod(0o600)
+
     # ------------------------------------------------------------------
     # JWTs
 
-    def _mint(self, token_type: str, client_id: str, subject: str, ttl: int, gen: int = 0) -> str:
+    def _mint(self, token_type: str, client_id: str, subject: str, ttl: int, gen: int) -> str:
         now = int(time.time())
         return jwt.encode(
             {
                 "iss": self.issuer_url,
-                "aud": "notes-mcp",
+                "aud": self.resource_url,
                 "sub": subject,
                 "gen": gen,
                 "client_id": client_id,
@@ -255,33 +238,33 @@ class NotesOAuthProvider:
                 "type": token_type,
                 "iat": now,
                 "exp": now + ttl,
-                "jti": secrets.token_hex(8),
+                "jti": secrets.token_hex(16),
             },
             self._secret,
             algorithm="HS256",
         )
 
     def _verify(self, token: str, token_type: str) -> dict[str, Any] | None:
-        """Signature, expiry and type, then the principal must still resolve."""
+        """Signature, expiry, issuer, audience, type; then the owner must still resolve."""
         try:
             claims: dict[str, Any] = jwt.decode(
                 token,
                 self._secret,
                 algorithms=["HS256"],
-                audience="notes-mcp",
+                audience=self.resource_url,
                 issuer=self.issuer_url,
-                options={"require": ["exp", "aud", "iss", "sub"]},
+                options={"require": ["exp", "aud", "iss", "sub", "jti"]},
             )
         except jwt.PyJWTError:
             return None
         if claims.get("type") != token_type:
             return None
-        if self.members.resolve(str(claims["sub"]), int(claims.get("gen", 0))) is None:
+        if self.owner.resolve(str(claims["sub"]), int(claims.get("gen", -1))) is None:
             return None
         return claims
 
     # ------------------------------------------------------------------
-    # login (our pages call these)
+    # GitHub callback (pages.py calls this)
 
     def _prune_pending(self) -> None:
         now = time.monotonic()
@@ -289,34 +272,19 @@ class NotesOAuthProvider:
             s: p for s, p in self._pending.items() if now - p.created_at < PENDING_STATE_TTL
         }
 
-    def _pending_for(self, state: str | None, purpose: str | None = None) -> _PendingAuth:
+    async def handle_callback(self, code: str | None, state: str | None) -> str:
+        """GitHub redirected back to us; return where the browser goes next."""
+        if not code or not state:
+            raise CallbackError("missing code or state")
         self._prune_pending()
-        pending = self._pending.get(state or "")
-        if pending is None or (purpose is not None and pending.purpose != purpose):
+        pending = self._pending.pop(state, None)
+        if pending is None:
             raise CallbackError("This sign-in link has expired or was already used.")
-        return pending
-
-    def login_page_ok(self, state: str | None) -> bool:
-        try:
-            self._pending_for(state, "mcp")
-        except CallbackError:
-            return False
-        return True
-
-    def github_url_for(self, state: str | None) -> str:
-        """The GitHub leg of an MCP login started at /authorize."""
-        self._pending_for(state, "mcp")
-        assert state is not None
-        return self.upstream.authorize_url(state)
-
-    def begin_admin_login(self) -> str:
-        self._prune_pending()
-        state = secrets.token_urlsafe(32)
-        self._pending[state] = _PendingAuth(purpose="admin")
-        return self.upstream.authorize_url(state)
-
-    def _finish_mcp(self, pending: _PendingAuth, subject: str) -> str:
-        assert pending.params is not None and pending.client_id is not None
+        user = await self.identify(code)
+        subject = self.owner.login_github(user)
+        if subject is None:
+            logger.warning("rejected github login", extra={"login": user.login, "id": user.id})
+            raise CallbackError(f"GitHub user {user.login!r} is not allowed", status=403)
         our_code = secrets.token_urlsafe(32)
         self._codes[our_code] = AuthorizationCode(
             code=our_code,
@@ -326,77 +294,13 @@ class NotesOAuthProvider:
             code_challenge=pending.params.code_challenge,
             redirect_uri=pending.params.redirect_uri,
             redirect_uri_provided_explicitly=pending.params.redirect_uri_provided_explicitly,
-            resource=pending.params.resource,
+            resource=self.resource_url,
             subject=subject,
         )
-        self.members.record_login(subject)
-        logger.info(
-            "authorization granted", extra={"subject": subject, "client_id": pending.client_id}
-        )
+        logger.info("authorization granted", extra={"client_id": pending.client_id})
         return construct_redirect_uri(
             str(pending.params.redirect_uri), code=our_code, state=pending.params.state
         )
-
-    async def handle_callback(self, code: str | None, state: str | None) -> CallbackResult:
-        """GitHub redirected back to us; finish an MCP or admin login."""
-        if not code or not state:
-            raise CallbackError("missing code or state")
-        pending = self._pending_for(state)
-        del self._pending[state]
-
-        user = await self.identify(code)
-        subject = self.members.login_github(user)
-        if pending.purpose == "admin":
-            if subject is None or not self.members.is_admin_subject(subject):
-                logger.warning("rejected admin login", extra={"login": user.login})
-                raise CallbackError(f"GitHub user {user.login!r} is not an admin", status=403)
-            session = self._mint(
-                "admin_session",
-                "admin",
-                subject,
-                ADMIN_SESSION_TTL,
-                gen=self.members.admin_session_generation(subject),
-            )
-            return CallbackResult(f"{self.issuer_url}/admin", admin_session=session)
-        if subject is None:
-            logger.warning("rejected github login", extra={"login": user.login, "id": user.id})
-            raise CallbackError(f"GitHub user {user.login!r} is not allowed", status=403)
-        return CallbackResult(self._finish_mcp(pending, subject))
-
-    def handle_code_login(self, state: str | None, code: str) -> str:
-        """An access code was submitted on the login page."""
-        pending = self._pending_for(state, "mcp")
-        subject = self.members.login_code(code)
-        if subject is None:
-            pending.code_attempts += 1
-            if pending.code_attempts >= MAX_CODE_ATTEMPTS:
-                self._pending.pop(state or "", None)
-            logger.warning("rejected access code")
-            raise CallbackError("that access code isn't valid", status=403)
-        self._pending.pop(state or "", None)
-        return self._finish_mcp(pending, subject)
-
-    # ------------------------------------------------------------------
-    # admin sessions
-
-    def verify_admin_session(self, token: str | None) -> str | None:
-        """The admin subject behind a session cookie, if still an admin."""
-        if not token:
-            return None
-        claims = self._verify(token, "admin_session")
-        if claims is None:
-            return None
-        subject = str(claims["sub"])
-        if not self.members.is_admin_subject(subject):
-            return None
-        if claims.get("gen", 0) != self.members.admin_session_generation(subject):
-            return None  # signed out since this session began
-        return subject
-
-    def csrf_token(self, session: str) -> str:
-        return hmac.new(
-            self._secret.encode(), b"csrf:" + session.encode(), hashlib.sha256
-        ).hexdigest()
 
     # ------------------------------------------------------------------
     # OAuthAuthorizationServerProvider protocol
@@ -406,10 +310,7 @@ class NotesOAuthProvider:
 
     async def register_client(self, client_info: OAuthClientInformationFull) -> None:
         if _cid(client_info) not in self._clients and len(self._clients) >= MAX_CLIENTS:
-            logger.warning(
-                "client registration rejected: limit reached",
-                extra={"max_clients": MAX_CLIENTS},
-            )
+            logger.warning("client registration rejected: limit reached")
             raise RegistrationError(
                 error="invalid_client_metadata",
                 error_description="registration limit reached",
@@ -427,10 +328,16 @@ class NotesOAuthProvider:
     async def authorize(
         self, client: OAuthClientInformationFull, params: AuthorizationParams
     ) -> str:
+        if params.resource and not _same_resource(params.resource, self.resource_url):
+            logger.warning("authorize for a foreign resource", extra={"resource": params.resource})
+            raise AuthorizeError(
+                error="invalid_request",
+                error_description=f"unknown resource; this server is {self.resource_url}",
+            )
         self._prune_pending()
         state = secrets.token_urlsafe(32)
-        self._pending[state] = _PendingAuth(purpose="mcp", client_id=_cid(client), params=params)
-        return construct_redirect_uri(f"{self.issuer_url}/auth/login", state=state)
+        self._pending[state] = _PendingAuth(client_id=_cid(client), params=params)
+        return self.upstream.authorize_url(state)
 
     async def load_authorization_code(
         self, client: OAuthClientInformationFull, authorization_code: str
@@ -446,7 +353,7 @@ class NotesOAuthProvider:
     def _issue(
         self, client: OAuthClientInformationFull, subject: str, scopes: list[str]
     ) -> OAuthToken:
-        gen = self.members.generation(subject)
+        gen = self.owner.generation
         return OAuthToken(
             access_token=self._mint("access", _cid(client), subject, ACCESS_TOKEN_TTL, gen),
             token_type="Bearer",
@@ -464,11 +371,24 @@ class NotesOAuthProvider:
             raise TokenError(error="invalid_grant", error_description="code has no subject")
         return self._issue(client, subject, authorization_code.scopes)
 
+    def _refresh_reused(self, jti: str) -> bool:
+        """True if this refresh token was already exchanged; revokes all
+        sessions unless it is a quick retry of the same exchange."""
+        used = self._used_refresh.get(jti)
+        if used is None:
+            return False
+        if time.time() - used[1] > REFRESH_REUSE_GRACE:
+            logger.warning("refresh token reuse: revoking all sessions")
+            self.owner.revoke_all()
+        return True
+
     async def load_refresh_token(
         self, client: OAuthClientInformationFull, refresh_token: str
     ) -> RefreshToken | None:
         claims = self._verify(refresh_token, "refresh")
         if claims is None or claims.get("client_id") != _cid(client):
+            return None
+        if self._refresh_reused(str(claims["jti"])):
             return None
         return RefreshToken(
             token=refresh_token,
@@ -484,9 +404,11 @@ class NotesOAuthProvider:
         refresh_token: RefreshToken,
         scopes: list[str],
     ) -> OAuthToken:
-        # load_refresh_token just re-resolved the principal; nothing to add.
-        if refresh_token.subject is None:
-            raise TokenError(error="invalid_grant", error_description="token has no subject")
+        claims = self._verify(refresh_token.token, "refresh")
+        if claims is None or refresh_token.subject is None:
+            raise TokenError(error="invalid_grant", error_description="refresh token invalid")
+        self._used_refresh[str(claims["jti"])] = [float(claims["exp"]), time.time()]
+        self._save_used_refresh()
         return self._issue(client, refresh_token.subject, scopes or refresh_token.scopes)
 
     async def load_access_token(self, token: str) -> AccessToken | None:
@@ -498,11 +420,11 @@ class NotesOAuthProvider:
             client_id=str(claims.get("client_id", "")),
             scopes=list(claims.get("scopes", [])),
             expires_at=int(claims["exp"]),
+            resource=self.resource_url,
             subject=str(claims["sub"]),
+            claims=claims,
         )
 
     async def revoke_token(self, token: AccessToken | RefreshToken) -> None:
-        # Stateless JWTs: nothing to delete. Revocation is per principal
-        # (member generation / ADMIN_USERS), checked on every use; rotate the
-        # signing secret to revoke everyone.
-        return None
+        # Single owner: revoking any token ends every session.
+        self.owner.revoke_all()
