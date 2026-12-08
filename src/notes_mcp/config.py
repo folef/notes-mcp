@@ -69,6 +69,7 @@ class Settings:
     write_paths: tuple[str, ...]
     propose_paths: tuple[str, ...]
     never_paths: tuple[str, ...]
+    instructions_path: str | None
     github_oauth_client_id: str
     github_oauth_client_secret: str
     oauth_state_dir: Path
@@ -127,6 +128,7 @@ class Settings:
             write_paths=write_paths,
             propose_paths=propose_paths,
             never_paths=never_paths,
+            instructions_path=(os.environ.get("INSTRUCTIONS_PATH") or "").strip() or None,
             github_oauth_client_id=gh_client_id,
             github_oauth_client_secret=gh_oauth_secret,
             oauth_state_dir=Path(os.environ.get("OAUTH_STATE_DIR", "/data")),

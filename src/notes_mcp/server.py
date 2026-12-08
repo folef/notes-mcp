@@ -32,7 +32,7 @@ from pydantic import AnyHttpUrl
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
-from notes_mcp import files, pages, resources
+from notes_mcp import files, instructions, pages, resources
 from notes_mcp.access import NONE, Grants, Tier, strictest
 from notes_mcp.auth import SCOPES, GitHubUpstream, NotesOAuthProvider, callback_url
 from notes_mcp.config import Settings
@@ -312,9 +312,13 @@ def read_note(note_id: str) -> dict[str, Any]:
 @logged_tool
 @guarded(filters_output=True)
 def search_notes(query: str, max_results: int = 20) -> dict[str, Any]:
-    """Full-text search (ripgrep, literal, smart-case) across all notes.
+    """Search all notes; the first step whenever an answer depends on what the notes know.
 
-    Returns matches as {note_id, file, line_number, snippet} with ±2 lines
+    Use it when a question involves the owner's people, projects, decisions,
+    preferences or past work and the conversation doesn't already hold the
+    answer. Matching is literal (ripgrep, smart-case): pass one to three
+    distinctive words or a name, not a sentence, and try a variant when
+    nothing matches. Returns matches as {note_id, file, line_number, snippet} with ±2 lines
     of context around each match. Binary files are skipped.
     """
     grants = _principal().grants
@@ -397,6 +401,7 @@ async def create_note(
 ) -> dict[str, Any]:
     """Create a new note from a template.
 
+    Only when no existing note fits: search first, and prefer append_to_note.
     A `note_id` ending in .md (e.g. "notes/new-idea.md") creates a single
     markdown file; otherwise a folder note with index.md is created.
     `template` names a file in the repo's .templates/ directory; omit it to
@@ -414,7 +419,11 @@ async def create_note(
 @logged_tool
 @guarded(write=("note_id",), content=("content", "section"))
 async def append_to_note(note_id: str, content: str, section: str | None = None) -> dict[str, Any]:
-    """Append markdown content to a note.
+    """Append markdown content to a note: the usual way to file something.
+
+    Use it, without asking first, for a lasting decision, fact, open thread or
+    lesson: one or two lines, dated, with the source, in the note it belongs
+    to, or notes/inbox.md when unsure.
 
     With `section`, the content is appended at the end of that heading's
     section (the heading is created at the end of the note if absent).
@@ -466,6 +475,18 @@ def _prepare_repo() -> None:
         git_ops.pull()
 
 
+def _apply_instructions() -> bool:
+    """Set the MCP instructions once the repo is in place; True if the owner's file was used."""
+    owner_text = instructions.owner_text(
+        settings.notes_repo_path, settings.instructions_path, grants
+    )
+    # FastMCP takes instructions at construction, before the repo exists; set them now.
+    mcp._mcp_server.instructions = instructions.build(
+        settings.write_paths, settings.propose_paths, owner_text
+    )
+    return owner_text is not None
+
+
 def main() -> None:
     setup_logging(settings.log_level)
     settings.validate_startup()
@@ -477,6 +498,7 @@ def main() -> None:
     if not git_ops.enabled:
         logger.error("the notes repo is not a git repository; refusing to start")
         raise SystemExit(1)
+    has_owner_text = _apply_instructions()
     logger.info(
         "starting notes-mcp",
         extra={
@@ -487,6 +509,7 @@ def main() -> None:
             "write_paths": list(settings.write_paths),
             "propose_paths": list(settings.propose_paths),
             "never_paths": list(settings.never_paths),
+            "instructions_file": has_owner_text,
         },
     )
     app = mcp.streamable_http_app()
