@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 from conftest import git
 
-from notes_mcp.git_ops import Change, GitError, GitOps, propose_flow, write_flow
+from notes_mcp.git_ops import Change, GitError, GitOps, propose_flow, refresh_flow, write_flow
 from notes_mcp.notes import NotesStore
 
 
@@ -319,3 +319,57 @@ def test_head_valid_detects_interrupted_clone(remote: Path, tmp_path: Path) -> N
 
 def test_head_valid_on_healthy_clone(ops: GitOps) -> None:
     assert ops.head_valid() is True
+
+
+# ----------------------------------------------------------------------
+# pull before read
+
+
+def _push_from_elsewhere(remote: Path, dest: Path, text: str) -> None:
+    other = clone(remote, dest)
+    (other / "gear" / "index.md").write_text(text)
+    git(other, "add", "-A")
+    git(other, "commit", "-m", "remote edit")
+    git(other, "push", "origin", "main")
+
+
+def test_pull_is_due_until_pulled_and_again_after_the_age(
+    ops: GitOps, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = [1000.0]
+    monkeypatch.setattr("notes_mcp.git_ops.time.monotonic", lambda: now[0])
+    assert ops.pull_due(300)
+    ops.pull()
+    assert not ops.pull_due(300)
+    now[0] += 299
+    assert not ops.pull_due(300)
+    now[0] += 1
+    assert ops.pull_due(300)
+
+
+def test_pull_is_never_due_without_a_remote(tmp_path: Path) -> None:
+    repo = tmp_path / "solo"
+    repo.mkdir()
+    git(repo, "init", "-b", "main")
+    assert not GitOps(repo_path=repo).pull_due(0)
+
+
+def test_refresh_flow_brings_in_remote_commits(
+    local: Path, remote: Path, tmp_path: Path, ops: GitOps
+) -> None:
+    _push_from_elsewhere(remote, tmp_path / "other", "remote version\n")
+    refresh_flow(NotesStore(local), ops)
+    assert (local / "gear" / "index.md").read_text() == "remote version\n"
+
+
+def test_refresh_flow_keeps_the_local_copy_when_the_pull_fails(
+    local: Path, remote: Path, tmp_path: Path, ops: GitOps
+) -> None:
+    _push_from_elsewhere(remote, tmp_path / "other", "remote version\n")
+    (local / "gear" / "index.md").write_text("local version\n")
+    git(local, "add", "-A")
+    git(local, "commit", "-m", "local edit")
+    refresh_flow(NotesStore(local), ops)
+    assert (local / "gear" / "index.md").read_text() == "local version\n"
+    assert git_out(local, "status", "--porcelain") == ""
+    assert not ops.pull_due(300)

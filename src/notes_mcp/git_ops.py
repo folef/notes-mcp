@@ -5,6 +5,9 @@ push, serialized by a single process-wide asyncio lock held by the caller
 (server.py). Pull conflicts abort the operation with a structured error and
 leave the tree clean; a rejected push is retried once after re-pulling.
 
+Reads pull too, but only when the last pull is older than a set age
+(`refresh_flow`), so what was pushed from elsewhere shows up without a write.
+
 Two degraded modes make local dev painless and are safe in production:
 - not a git repo at all → all git steps are no-ops (Phase 1 behavior);
 - git repo without an "origin" remote → commit locally, skip pull/push.
@@ -18,6 +21,7 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -69,6 +73,7 @@ class GitOps:
     author_email: str = "claude-mcp@users.noreply.github.com"
     token: str | None = None
     _askpass: Path | None = field(default=None, init=False, repr=False)
+    _pulled_at: float | None = field(default=None, init=False, repr=False)
 
     def __post_init__(self) -> None:
         self.repo_path = self.repo_path.resolve()
@@ -174,6 +179,8 @@ class GitOps:
         """git pull --rebase origin <branch>. Conflict → abort rebase, GitError."""
         if not self.has_remote:
             return
+        # Stamped before the attempt: a failing remote is retried after the age, not per read.
+        self._pulled_at = time.monotonic()
         result = self._run("pull", "--rebase", "origin", self.branch, timeout=120)
         if result.returncode != 0:
             self._run("rebase", "--abort")
@@ -186,6 +193,12 @@ class GitOps:
                     },
                 }
             )
+
+    def pull_due(self, max_age: float) -> bool:
+        """True when there is a remote and the last pull attempt is at least max_age seconds old."""
+        if not self.has_remote:
+            return False
+        return self._pulled_at is None or time.monotonic() - self._pulled_at >= max_age
 
     def commit_and_push(
         self, paths: list[str], message: str, author: tuple[str, str] | None = None
@@ -356,6 +369,21 @@ def write_flow(store: NotesStore, git_ops: GitOps, change: Change) -> dict[str, 
         # stderr here so failures are diagnosable from docker logs.
         logger.warning("write failed", extra={"git_error": exc.payload})
         return exc.payload
+
+
+def refresh_flow(store: NotesStore, git_ops: GitOps) -> None:
+    """Pull so reads see what was pushed elsewhere. Caller must hold the process write lock.
+
+    A failed pull is logged and the local copy keeps being served: reading
+    must not depend on the remote being reachable.
+    """
+    try:
+        git_ops.pull()
+    except GitError as exc:
+        logger.warning("pull before read failed; serving the local copy", extra=exc.payload)
+    except subprocess.TimeoutExpired:
+        logger.warning("pull before read timed out; serving the local copy")
+    store.refresh_all_updated_at()
 
 
 def propose_flow(

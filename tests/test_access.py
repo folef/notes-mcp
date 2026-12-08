@@ -483,3 +483,34 @@ def test_tool_log_tells_proposals_from_direct_writes(caplog: pytest.LogCaptureFi
         _log_outcome("edit_note", "notes/x.md", 0.0, "r2", {"status": "edited"})
         _log_outcome("edit_note", "infra/x.md", 0.0, "r3", {"error": "forbidden"})
     assert [r.__dict__["status"] for r in caplog.records] == ["proposed", "ok", "forbidden"]
+
+
+# ----------------------------------------------------------------------
+# reads pull when the local copy is old
+
+
+def _push_inbox_from_elsewhere(origin: Path, dest: Path, text: str) -> None:
+    subprocess.run(["git", "clone", "-q", str(origin), str(dest)], check=True)
+    (dest / "notes" / "inbox.md").write_text(text)
+    git(dest, "add", "-A")
+    git(dest, "commit", "-m", "edit elsewhere")
+    git(dest, "push", "origin", "main")
+
+
+async def test_read_sees_a_push_from_elsewhere_only_after_the_age(
+    server: ModuleType, origin: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    as_user(server, monkeypatch, OWNER)
+    assert "paprika" in await call(server, "read_note", {"note_id": "notes/inbox.md"})
+    _push_inbox_from_elsewhere(origin, tmp_path / "elsewhere", "# Inbox\n\n- saffron\n")
+    assert "saffron" not in await call(server, "read_note", {"note_id": "notes/inbox.md"})
+    monkeypatch.setattr(server.git_ops, "_pulled_at", None)
+    assert "saffron" in await call(server, "read_note", {"note_id": "notes/inbox.md"})
+
+
+async def test_a_refused_read_does_not_pull(
+    server: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    as_user(server, monkeypatch, None)
+    await call(server, "read_note", {"note_id": "notes/inbox.md"})
+    assert server.git_ops.pull_due(server.settings.read_pull_seconds)

@@ -12,6 +12,9 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
+# A read pulls from the remote first when the last pull is older than this.
+DEFAULT_READ_PULL_SECONDS = 300
+
 
 class ConfigError(Exception):
     """Raised at startup when required configuration is missing or invalid."""
@@ -70,6 +73,7 @@ class Settings:
     propose_paths: tuple[str, ...]
     never_paths: tuple[str, ...]
     instructions_path: str | None
+    read_pull_seconds: int
     github_oauth_client_id: str
     github_oauth_client_secret: str
     oauth_state_dir: Path
@@ -110,6 +114,9 @@ class Settings:
         write_paths = _paths_env("WRITE_PATHS", "notes", required=True)
         propose_paths = _paths_env("PROPOSE_PATHS", "")
         never_paths = _paths_env("NEVER_PATHS", "")
+        read_pull_seconds = _int_env("READ_PULL_SECONDS", DEFAULT_READ_PULL_SECONDS)
+        if read_pull_seconds < 0:
+            raise ConfigError("READ_PULL_SECONDS must be 0 or more")
 
         return cls(
             notes_repo_path=repo_path,
@@ -129,6 +136,7 @@ class Settings:
             propose_paths=propose_paths,
             never_paths=never_paths,
             instructions_path=(os.environ.get("INSTRUCTIONS_PATH") or "").strip() or None,
+            read_pull_seconds=read_pull_seconds,
             github_oauth_client_id=gh_client_id,
             github_oauth_client_secret=gh_oauth_secret,
             oauth_state_dir=Path(os.environ.get("OAUTH_STATE_DIR", "/data")),

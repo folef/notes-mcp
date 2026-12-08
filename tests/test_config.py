@@ -142,3 +142,13 @@ def test_git_env_without_token(tmp_path: Path) -> None:
     env = GitOps(repo_path=tmp_path)._git_env()
     assert "GIT_PASSWORD" not in env
     assert "GIT_ASKPASS" not in env
+
+
+def test_read_pull_seconds_defaults_and_rejects_negative(monkeypatch: pytest.MonkeyPatch) -> None:
+    _clear(monkeypatch)
+    _complete(monkeypatch)
+    monkeypatch.delenv("READ_PULL_SECONDS", raising=False)
+    assert Settings.from_env().read_pull_seconds == 300
+    monkeypatch.setenv("READ_PULL_SECONDS", "-1")
+    with pytest.raises(ConfigError, match="READ_PULL_SECONDS"):
+        Settings.from_env()

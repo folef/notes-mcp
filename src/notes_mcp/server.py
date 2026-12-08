@@ -1,6 +1,7 @@
 """FastMCP app and tool registration.
 
-Read tools call the store directly. Write tools run through `_locked_write`:
+Read tools call the store directly, after a pull when the last one is older
+than READ_PULL_SECONDS (`fresh`). Write tools run through `_locked_write`:
 pull --rebase → mutate → add/commit/push, serialized by one process-wide
 asyncio lock so concurrent tool calls can't interleave git operations. The
 blocking git/filesystem work runs in a worker thread.
@@ -37,7 +38,14 @@ from notes_mcp.access import NONE, Grants, Tier, strictest
 from notes_mcp.auth import SCOPES, GitHubUpstream, NotesOAuthProvider, callback_url
 from notes_mcp.config import Settings
 from notes_mcp.errors import error
-from notes_mcp.git_ops import Change, GitError, GitOps, propose_flow, write_flow
+from notes_mcp.git_ops import (
+    Change,
+    GitError,
+    GitOps,
+    propose_flow,
+    refresh_flow,
+    write_flow,
+)
 from notes_mcp.logging import logged_tool, logger, setup_logging
 from notes_mcp.notes import NotesStore
 from notes_mcp.owner import Owner, Principal
@@ -278,6 +286,26 @@ async def _write(note_id: str, mutate: Callable[[], dict[str, Any]], verb: str) 
         )
 
 
+async def _refresh_if_due() -> None:
+    if not git_ops.pull_due(settings.read_pull_seconds):
+        return
+    async with _write_lock:
+        # Checked again: another call may have pulled while this one waited for the lock.
+        if git_ops.pull_due(settings.read_pull_seconds):
+            await anyio.to_thread.run_sync(refresh_flow, store, git_ops)
+
+
+def fresh(fn: Callable[..., dict[str, Any]]) -> Callable[..., Any]:
+    """Read-tool decorator: pull first when the local copy is older than READ_PULL_SECONDS."""
+
+    @wraps(fn)
+    async def wrapper(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        await _refresh_if_due()
+        return fn(*args, **kwargs)
+
+    return wrapper
+
+
 # ----------------------------------------------------------------------
 # read tools
 
@@ -285,6 +313,7 @@ async def _write(note_id: str, mutate: Callable[[], dict[str, Any]], verb: str) 
 @mcp.tool()
 @logged_tool
 @guarded(filters_output=True)
+@fresh
 def list_notes(filter: str | None = None) -> dict[str, Any]:
     """List all notes as {id, title, tags, updated_at, path}, newest first.
 
@@ -301,6 +330,7 @@ def list_notes(filter: str | None = None) -> dict[str, Any]:
 @mcp.tool()
 @logged_tool
 @guarded(read=("note_id",))
+@fresh
 def read_note(note_id: str) -> dict[str, Any]:
     """Read a note: its markdown content, frontmatter, and sibling files.
 
@@ -313,6 +343,7 @@ def read_note(note_id: str) -> dict[str, Any]:
 @mcp.tool()
 @logged_tool
 @guarded(filters_output=True)
+@fresh
 def search_notes(query: str, max_results: int = 20) -> dict[str, Any]:
     """Search all notes; the first step whenever an answer depends on what the notes know.
 
@@ -330,6 +361,7 @@ def search_notes(query: str, max_results: int = 20) -> dict[str, Any]:
 @mcp.tool()
 @logged_tool
 @guarded(read=("note_id",))
+@fresh
 def read_note_file(
     note_id: str, filename: str, start_line: int | None = None, limit: int = 500
 ) -> dict[str, Any]:
@@ -345,6 +377,7 @@ def read_note_file(
 @mcp.tool()
 @logged_tool
 @guarded(read=("note_id",))
+@fresh
 def note_history(note_id: str, limit: int = 10) -> dict[str, Any]:
     """List the git commits that touched a note, newest first.
 
@@ -362,6 +395,7 @@ def note_history(note_id: str, limit: int = 10) -> dict[str, Any]:
 @mcp.tool()
 @logged_tool
 @guarded(filters_output=True)
+@fresh
 def list_resources() -> dict[str, Any]:
     """List imported reference documents (articles, specs, papers).
 
@@ -379,6 +413,7 @@ def list_resources() -> dict[str, Any]:
 @mcp.tool()
 @logged_tool
 @guarded(resources_read=("resource_id",))
+@fresh
 def read_resource(resource_id: str, start_line: int = 1, limit: int = 200) -> dict[str, Any]:
     """Read a window of a resource document (never the whole thing).
 
