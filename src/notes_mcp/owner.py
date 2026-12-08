@@ -6,7 +6,8 @@ keeps access after renaming. Tokens carry the owner's generation;
 `revoke_all` bumps it, which ends every session at once (used on
 refresh-token reuse).
 
-The owner reads the whole repo and writes only under WRITE_PATHS.
+The owner reads the whole repo; what it may write, propose or never touch
+is the Grants it is given (WRITE_PATHS, PROPOSE_PATHS, NEVER_PATHS).
 State persists as JSON in the OAuth state dir.
 """
 
@@ -38,10 +39,10 @@ class Principal:
 
 
 class Owner:
-    def __init__(self, path: Path, login: str, write_paths: tuple[str, ...]) -> None:
+    def __init__(self, path: Path, login: str, grants: Grants) -> None:
         self.path = path
         self.login = login.strip().lower()
-        self.grants = Grants.build(read=["**"], write=list(write_paths))
+        self.grants = grants
         self._lock = threading.Lock()
         self._github_id: int | None = None
         self._generation = 0

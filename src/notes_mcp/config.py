@@ -42,6 +42,17 @@ def _secret_env(name: str) -> str | None:
     return value
 
 
+def _paths_env(name: str, default: str, *, required: bool = False) -> tuple[str, ...]:
+    """Comma-separated repo path patterns (see access.py). Never the whole repo."""
+    raw = os.environ.get(name, default)
+    paths = tuple(p.strip().strip("/") for p in raw.split(",") if p.strip())
+    if required and not paths:
+        raise ConfigError(f"{name} must list at least one repo folder, e.g. notes")
+    if any(p in ("*", "**") or ".." in p.split("/") for p in paths):
+        raise ConfigError(f"{name} must list repo folders or files, e.g. notes or notes,journal")
+    return paths
+
+
 @dataclass(frozen=True)
 class Settings:
     notes_repo_path: Path
@@ -56,6 +67,8 @@ class Settings:
     public_url: str
     owner_login: str
     write_paths: tuple[str, ...]
+    propose_paths: tuple[str, ...]
+    never_paths: tuple[str, ...]
     github_oauth_client_id: str
     github_oauth_client_secret: str
     oauth_state_dir: Path
@@ -93,11 +106,9 @@ class Settings:
             raise ConfigError(f"missing required configuration: {' / '.join(missing)}")
         if "," in owner_login:
             raise ConfigError("OWNER_GITHUB_LOGIN takes exactly one GitHub login")
-        write_paths = tuple(
-            p.strip().strip("/") for p in os.environ.get("WRITE_PATHS", "notes").split(",")
-        )
-        if not all(write_paths) or any(p in ("*", "**") or ".." in p for p in write_paths):
-            raise ConfigError("WRITE_PATHS must list repo folders, e.g. notes or notes,journal")
+        write_paths = _paths_env("WRITE_PATHS", "notes", required=True)
+        propose_paths = _paths_env("PROPOSE_PATHS", "")
+        never_paths = _paths_env("NEVER_PATHS", "")
 
         return cls(
             notes_repo_path=repo_path,
@@ -114,6 +125,8 @@ class Settings:
             public_url=public_url,
             owner_login=owner_login,
             write_paths=write_paths,
+            propose_paths=propose_paths,
+            never_paths=never_paths,
             github_oauth_client_id=gh_client_id,
             github_oauth_client_secret=gh_oauth_secret,
             oauth_state_dir=Path(os.environ.get("OAUTH_STATE_DIR", "/data")),

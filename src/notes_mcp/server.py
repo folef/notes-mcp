@@ -7,6 +7,10 @@ blocking git/filesystem work runs in a worker thread.
 
 Tools are deliberately few: list, search and read; create, append and edit.
 Nothing executes code, fetches URLs, deletes, moves or rewrites whole files.
+
+Each write goes by its path's tier (access.py): WRITE_PATHS commit to the
+tracked branch; PROPOSE_PATHS go to an atlas/proposals/ branch plus a pull
+request that only a person merges; everything else is refused.
 """
 
 from __future__ import annotations
@@ -29,21 +33,28 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
 from notes_mcp import files, pages, resources
-from notes_mcp.access import NONE
+from notes_mcp.access import NONE, Grants, Tier, strictest
 from notes_mcp.auth import SCOPES, GitHubUpstream, NotesOAuthProvider, callback_url
 from notes_mcp.config import Settings
 from notes_mcp.errors import error
-from notes_mcp.git_ops import GitError, GitOps, write_flow
+from notes_mcp.git_ops import Change, GitError, GitOps, propose_flow, write_flow
 from notes_mcp.logging import logged_tool, logger, setup_logging
 from notes_mcp.notes import NotesStore
 from notes_mcp.owner import Owner, Principal
+from notes_mcp.proposals import PullRequests, branch_name
 
 VERSION = _package_version("notes-mcp")
 # Per tool call. Notes are text; anything bigger is not a note.
 MAX_WRITE_BYTES = 256 * 1024
 
 settings = Settings.from_env()
-owner = Owner(settings.oauth_state_dir / "owner.json", settings.owner_login, settings.write_paths)
+grants = Grants.build(
+    read=["**"],
+    write=list(settings.write_paths),
+    propose=list(settings.propose_paths),
+    never=list(settings.never_paths),
+)
+owner = Owner(settings.oauth_state_dir / "owner.json", settings.owner_login, grants)
 store = NotesStore(settings.notes_repo_path)
 git_ops = GitOps(
     repo_path=settings.notes_repo_path,
@@ -51,6 +62,10 @@ git_ops = GitOps(
     author_name=settings.git_author_name,
     author_email=settings.git_author_email,
     token=settings.github_token,
+)
+
+pull_requests = PullRequests(
+    settings.notes_repo_url, settings.github_token, settings.notes_repo_branch
 )
 
 _write_lock = asyncio.Lock()
@@ -112,11 +127,6 @@ def _principal() -> Principal:
     return owner.resolve(subject, owner.generation) or _DENIED
 
 
-def _commit_author() -> tuple[str, str] | None:
-    principal = _principal()
-    return (principal.name, principal.email) if principal.subject else None
-
-
 # ----------------------------------------------------------------------
 # access control (see access.py)
 #
@@ -141,6 +151,19 @@ def _permits(can: Callable[[str], bool], rel: str) -> bool:
     return real_rel == rel or can(real_rel)
 
 
+def _write_tier(grants: Grants, note_id: str) -> Tier | None:
+    """The strictest tier over the note id and the file it writes; symlinks are never written."""
+    tiers = []
+    for rel in {note_id, store.md_relpath(note_id)}:
+        target = store.repo_path / rel
+        if target.resolve() != target.absolute() or not target.resolve().is_relative_to(
+            store.repo_path
+        ):
+            return None
+        tiers.append(grants.write_tier(rel))
+    return strictest(*tiers)
+
+
 def _too_large(bound: dict[str, Any], names: tuple[str, ...]) -> dict[str, Any] | None:
     size = sum(len(str(bound.get(n) or "").encode()) for n in names)
     if size > MAX_WRITE_BYTES:
@@ -158,17 +181,15 @@ def _check_paths(bound: dict[str, Any], principal: Principal, spec: dict[str, An
             grants.can_read,
             lambda v: error("resource_not_found", resource_id=v),
         ),
-        (
-            spec["write"],
-            "",
-            grants.can_write,
-            lambda v: error("forbidden", note_id=v, reason="no write access to this path"),
-        ),
     ):
         for name in names:
             value = bound.get(name)
             if not isinstance(value, str) or not _permits(can, prefix + value):
                 return deny(value)
+    for name in spec["write"]:
+        value = bound.get(name)
+        if not isinstance(value, str) or _write_tier(grants, value) is None:
+            return error("forbidden", note_id=value, reason="this path can't be changed here")
     return None
 
 
@@ -226,15 +247,32 @@ def _assert_all_tools_guarded() -> None:
         raise RuntimeError(f"tools registered without an access declaration: {sorted(unguarded)}")
 
 
-async def _locked_write(
-    mutate: Callable[[], dict[str, Any]],
-    commit_paths: Callable[[dict[str, Any]], list[str]],
-    message: Callable[[dict[str, Any]], str],
-) -> dict[str, Any]:
-    author = _commit_author()
+async def _write(note_id: str, mutate: Callable[[], dict[str, Any]], verb: str) -> dict[str, Any]:
+    """Commit to the tracked branch, or propose via a pull request, by the path's tier."""
+    principal = _principal()
+    tier = _write_tier(principal.grants, note_id)
+    if tier is None:
+        return error("forbidden", note_id=note_id, reason="this path can't be changed here")
+    change = Change(
+        mutate,
+        lambda _: [store.md_relpath(note_id)],
+        lambda _: (
+            f"{verb} {note_id}" if tier is Tier.WRITE else f"Proposal: {verb.lower()} {note_id}"
+        ),
+        (principal.name, principal.email) if principal.subject else None,
+    )
     async with _write_lock:
+        if tier is Tier.WRITE:
+            return await anyio.to_thread.run_sync(write_flow, store, git_ops, change)
         return await anyio.to_thread.run_sync(
-            write_flow, store, git_ops, mutate, commit_paths, message, author
+            propose_flow,
+            store,
+            git_ops,
+            change,
+            branch_name(note_id),
+            lambda branch, title: pull_requests.open(
+                branch, title, path=note_id, owner=principal.name
+            ),
         )
 
 
@@ -345,7 +383,7 @@ def read_resource(resource_id: str, start_line: int = 1, limit: int = 200) -> di
 
 
 # ----------------------------------------------------------------------
-# write tools (one git commit each; only under WRITE_PATHS)
+# write tools (one git commit each, to the tracked branch or a proposal branch)
 
 
 @mcp.tool()
@@ -362,13 +400,13 @@ async def create_note(
     A `note_id` ending in .md (e.g. "notes/new-idea.md") creates a single
     markdown file; otherwise a folder note with index.md is created.
     `template` names a file in the repo's .templates/ directory; omit it to
-    use the built-in default. Fails if the note already exists. Writes are
-    only allowed under the server's write paths (by default notes/).
+    use the built-in default. Fails if the note already exists. Notes and
+    working files are committed directly; instructions, context, rules,
+    skills and docs come back as a pull request for Folef to review
+    (status "proposed"); other paths are refused.
     """
-    return await _locked_write(
-        lambda: store.create_note(note_id, title, tags, template),
-        lambda _: [store.md_relpath(note_id)],
-        lambda _: f"Create note: {note_id}",
+    return await _write(
+        note_id, lambda: store.create_note(note_id, title, tags, template), "Create"
     )
 
 
@@ -380,12 +418,11 @@ async def append_to_note(note_id: str, content: str, section: str | None = None)
 
     With `section`, the content is appended at the end of that heading's
     section (the heading is created at the end of the note if absent).
-    Without it, content is appended to the end of the file.
+    Without it, content is appended to the end of the file. Review-only
+    paths come back as a pull request (status "proposed").
     """
-    return await _locked_write(
-        lambda: store.append_to_note(note_id, content, section),
-        lambda _: [store.md_relpath(note_id)],
-        lambda _: f"Append to {note_id}",
+    return await _write(
+        note_id, lambda: store.append_to_note(note_id, content, section), "Append to"
     )
 
 
@@ -396,13 +433,10 @@ async def edit_note(note_id: str, old_str: str, new_str: str) -> dict[str, Any]:
     """Replace exactly one occurrence of old_str with new_str in a note.
 
     Fails with a structured error if old_str matches zero or multiple
-    times; include enough surrounding context to make it unique.
+    times; include enough surrounding context to make it unique. Review-only
+    paths come back as a pull request (status "proposed").
     """
-    return await _locked_write(
-        lambda: store.edit_note(note_id, old_str, new_str),
-        lambda _: [store.md_relpath(note_id)],
-        lambda _: f"Edit {note_id}",
-    )
+    return await _write(note_id, lambda: store.edit_note(note_id, old_str, new_str), "Edit")
 
 
 _assert_all_tools_guarded()
@@ -451,6 +485,8 @@ def main() -> None:
             "port": settings.port,
             "branch": git_ops.branch,
             "write_paths": list(settings.write_paths),
+            "propose_paths": list(settings.propose_paths),
+            "never_paths": list(settings.never_paths),
         },
     )
     app = mcp.streamable_http_app()

@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 from conftest import git
 
-from notes_mcp.git_ops import GitError, GitOps, write_flow
+from notes_mcp.git_ops import Change, GitError, GitOps, propose_flow, write_flow
 from notes_mcp.notes import NotesStore
 
 
@@ -152,9 +152,11 @@ def test_write_flow_append_commits_and_pushes(local: Path, remote: Path, ops: Gi
     result = write_flow(
         store,
         ops,
-        lambda: store.append_to_note("gear", "- Tailfin cargopack: 410g"),
-        lambda _: ["gear/index.md"],
-        lambda _: "Append to gear",
+        Change(
+            lambda: store.append_to_note("gear", "- Tailfin cargopack: 410g"),
+            lambda _: ["gear/index.md"],
+            lambda _: "Append to gear",
+        ),
     )
     assert result["status"] == "appended"
     assert result["git"]["pushed"]
@@ -167,9 +169,11 @@ def test_write_flow_tool_error_skips_commit(local: Path, remote: Path, ops: GitO
     result = write_flow(
         store,
         ops,
-        lambda: store.edit_note("gear", "absent text", "x"),
-        lambda _: ["gear/index.md"],
-        lambda _: "Edit gear",
+        Change(
+            lambda: store.edit_note("gear", "absent text", "x"),
+            lambda _: ["gear/index.md"],
+            lambda _: "Edit gear",
+        ),
     )
     assert result["error"] == "no_match"
     assert git_out(remote, "rev-parse", "HEAD") == before
@@ -192,11 +196,101 @@ def test_write_flow_conflict_returns_structured_error(
     result = write_flow(
         store,
         ops,
-        lambda: store.append_to_note("gear", "x"),
-        lambda _: ["gear/index.md"],
-        lambda _: "Append to gear",
+        Change(
+            lambda: store.append_to_note("gear", "x"),
+            lambda _: ["gear/index.md"],
+            lambda _: "Append to gear",
+        ),
     )
     assert result["error"] == "merge_conflict"
+
+
+# ----------------------------------------------------------------------
+# propose_flow: changes go to a review branch, never to main
+
+
+def _opener(calls: list[tuple[str, str]]):
+    def open_pr(branch: str, title: str) -> dict[str, str]:
+        calls.append((branch, title))
+        return {"pr_url": "https://example.test/pull/1"}
+
+    return open_pr
+
+
+def test_propose_flow_pushes_a_branch_and_leaves_main_alone(
+    local: Path, remote: Path, ops: GitOps
+) -> None:
+    store, calls = NotesStore(local), []
+    main_before = git_out(remote, "rev-parse", "main")
+    result = propose_flow(
+        store,
+        ops,
+        Change(
+            lambda: store.append_to_note("gear", "- proposed line"),
+            lambda _: ["gear/index.md"],
+            lambda _: "Propose: gear",
+            ("alice", "1+alice@users.noreply.github.com"),
+        ),
+        "atlas/proposals/test-1",
+        _opener(calls),
+    )
+    assert result["status"] == "proposed", result
+    assert result["proposal"]["pr_url"] == "https://example.test/pull/1"
+    assert calls == [("atlas/proposals/test-1", "Propose: gear")]
+    assert git_out(remote, "rev-parse", "main") == main_before
+    assert git_out(local, "rev-parse", "HEAD") == main_before
+    assert not git_out(local, "status", "--porcelain").strip()
+    assert "proposed line" not in (local / "gear" / "index.md").read_text()
+    shown = git_out(remote, "show", "atlas/proposals/test-1:gear/index.md")
+    assert "proposed line" in shown
+    parent = git_out(remote, "rev-parse", "atlas/proposals/test-1^")
+    assert parent == main_before
+    author = git_out(remote, "log", "-1", "--format=%an|%ae", "atlas/proposals/test-1")
+    assert author.strip() == "alice|1+alice@users.noreply.github.com"
+
+
+def test_propose_flow_new_file_leaves_no_trace(local: Path, remote: Path, ops: GitOps) -> None:
+    store = NotesStore(local)
+    result = propose_flow(
+        store,
+        ops,
+        Change(
+            lambda: store.create_note("docs/deep/new.md", "New"),
+            lambda _: ["docs/deep/new.md"],
+            lambda _: "Propose: docs/deep/new.md",
+        ),
+        "atlas/proposals/test-2",
+        _opener([]),
+    )
+    assert result["status"] == "proposed", result
+    assert not (local / "docs").exists()
+    assert git_out(remote, "ls-tree", "-r", "--name-only", "atlas/proposals/test-2").split() == [
+        "docs/deep/new.md",
+        "gear/index.md",
+    ]
+
+
+@pytest.mark.parametrize("branch", ["main", "atlas/proposals/../../main", "feature/x"])
+def test_propose_flow_refuses_branches_outside_the_prefix(
+    local: Path, remote: Path, ops: GitOps, branch: str
+) -> None:
+    store, calls = NotesStore(local), []
+    main_before = git_out(remote, "rev-parse", "main")
+    result = propose_flow(
+        store,
+        ops,
+        Change(
+            lambda: store.append_to_note("gear", "- x"),
+            lambda _: ["gear/index.md"],
+            lambda _: "Propose",
+        ),
+        branch,
+        _opener(calls),
+    )
+    assert result["error"] == "git_error"
+    assert calls == []
+    assert git_out(remote, "rev-parse", "main") == main_before
+    assert not git_out(local, "status", "--porcelain").strip()
 
 
 def test_head_valid_detects_interrupted_clone(remote: Path, tmp_path: Path) -> None:

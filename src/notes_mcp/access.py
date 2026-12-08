@@ -1,54 +1,95 @@
-"""Path grants: which repo paths a principal may read and write.
+"""Path grants: which repo paths a principal may read, write or propose.
 
 Patterns are glob-matched against repo-relative paths (`*` within one path
 segment, `**` across segments). A pattern also covers everything beneath
 what it names, so "kitchen" and "kitchen/**" both grant the folder and its
-contents. Resources are addressed as "resources/<resource_id>". Write
-implies read.
+contents. Resources are addressed as "resources/<resource_id>".
 
-Who holds which grants is members.py's job; this module only matches.
+Every path has one write tier, decided in this order:
+- never: matches a never pattern, or matches nothing (deny by default);
+- propose: matches a propose pattern; the change goes to a review branch
+  and a pull request, never to the tracked branch;
+- write: matches a write pattern; committed to the tracked branch.
+So a never pattern beats propose, and propose beats write. Writable and
+proposable paths are also readable.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from enum import StrEnum
 from pathlib import PurePosixPath
 
 
-def _expand(pattern: str) -> tuple[str, ...]:
-    pattern = pattern.strip().strip("/")
-    if pattern in ("", "**"):
-        return ("**",)
-    base = pattern.removesuffix("/**")
-    return (base, f"{base}/**")
+class Tier(StrEnum):
+    WRITE = "write"
+    PROPOSE = "propose"
+
+
+def _expand(patterns: list[str] | tuple[str, ...]) -> tuple[str, ...]:
+    out: list[str] = []
+    for raw in patterns:
+        pattern = raw.strip().strip("/")
+        if pattern in ("", "**"):
+            out.append("**")
+            continue
+        base = pattern.removesuffix("/**")
+        out += [base, f"{base}/**"]
+    return tuple(out)
+
+
+def _valid(path: str) -> bool:
+    """Never let an unnormalized path glob its way out."""
+    parts = path.split("/")
+    return bool(path) and not path.startswith("/") and all(s not in ("", ".", "..") for s in parts)
+
+
+def _matches(path: str, patterns: tuple[str, ...]) -> bool:
+    if "**" in patterns:
+        return True
+    candidate = PurePosixPath(path)
+    return any(candidate.full_match(p) for p in patterns)
 
 
 @dataclass(frozen=True)
 class Grants:
     read: tuple[str, ...] = ()
     write: tuple[str, ...] = ()
+    propose: tuple[str, ...] = ()
+    never: tuple[str, ...] = ()
 
     @classmethod
-    def build(cls, read: list[str], write: list[str]) -> Grants:
-        expanded_write = tuple(p for raw in write for p in _expand(raw))
-        expanded_read = tuple(p for raw in read for p in _expand(raw))
-        return cls(read=expanded_read + expanded_write, write=expanded_write)
-
-    @staticmethod
-    def _matches(path: str, patterns: tuple[str, ...]) -> bool:
-        parts = path.split("/")
-        if not path or path.startswith("/") or any(seg in ("", ".", "..") for seg in parts):
-            return False  # never let an unnormalized path glob its way out
-        if "**" in patterns:
-            return True
-        candidate = PurePosixPath(path)
-        return any(candidate.full_match(p) for p in patterns)
+    def build(
+        cls,
+        read: list[str],
+        write: list[str],
+        propose: list[str] | None = None,
+        never: list[str] | None = None,
+    ) -> Grants:
+        w, p = _expand(write), _expand(propose or [])
+        return cls(read=_expand(read) + w + p, write=w, propose=p, never=_expand(never or []))
 
     def can_read(self, path: str) -> bool:
-        return self._matches(path, self.read)
+        return _valid(path) and _matches(path, self.read)
+
+    def write_tier(self, path: str) -> Tier | None:
+        if not _valid(path) or _matches(path, self.never):
+            return None
+        if _matches(path, self.propose):
+            return Tier.PROPOSE
+        if _matches(path, self.write):
+            return Tier.WRITE
+        return None
 
     def can_write(self, path: str) -> bool:
-        return self._matches(path, self.write)
+        return self.write_tier(path) is Tier.WRITE
+
+
+def strictest(*tiers: Tier | None) -> Tier | None:
+    """The most restrictive of several tiers (None, i.e. never, wins)."""
+    if any(t is None for t in tiers):
+        return None
+    return Tier.PROPOSE if Tier.PROPOSE in tiers else Tier.WRITE
 
 
 FULL = Grants.build(read=[], write=["**"])

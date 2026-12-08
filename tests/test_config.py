@@ -49,6 +49,8 @@ AUTH_VARS = (
     "PUBLIC_URL",
     "OWNER_GITHUB_LOGIN",
     "WRITE_PATHS",
+    "PROPOSE_PATHS",
+    "NEVER_PATHS",
     "GITHUB_OAUTH_CLIENT_ID",
     "GITHUB_OAUTH_CLIENT_SECRET",
     "GITHUB_OAUTH_CLIENT_SECRET_FILE",
@@ -95,12 +97,33 @@ def test_exactly_one_owner(monkeypatch: pytest.MonkeyPatch) -> None:
         Settings.from_env()
 
 
-@pytest.mark.parametrize("value", ["**", "notes,", "../etc", "*"])
+@pytest.mark.parametrize("value", ["**", "", " , ", "../etc", "notes/../x", "*"])
 def test_write_paths_must_be_folders(monkeypatch: pytest.MonkeyPatch, value: str) -> None:
     _clear(monkeypatch)
     _complete(monkeypatch)
     monkeypatch.setenv("WRITE_PATHS", value)
     with pytest.raises(ConfigError, match="WRITE_PATHS"):
+        Settings.from_env()
+
+
+def test_tier_paths_parse(monkeypatch: pytest.MonkeyPatch) -> None:
+    _clear(monkeypatch)
+    _complete(monkeypatch)
+    monkeypatch.setenv("WRITE_PATHS", "notes, tasks ,domains/*")
+    monkeypatch.setenv("PROPOSE_PATHS", "CLAUDE.md,domains/*/context.md,")
+    monkeypatch.setenv("NEVER_PATHS", "domains/*/commands")
+    settings = Settings.from_env()
+    assert settings.write_paths == ("notes", "tasks", "domains/*")
+    assert settings.propose_paths == ("CLAUDE.md", "domains/*/context.md")
+    assert settings.never_paths == ("domains/*/commands",)
+
+
+@pytest.mark.parametrize("name", ["PROPOSE_PATHS", "NEVER_PATHS"])
+def test_tier_paths_refuse_whole_repo(monkeypatch: pytest.MonkeyPatch, name: str) -> None:
+    _clear(monkeypatch)
+    _complete(monkeypatch)
+    monkeypatch.setenv(name, "**")
+    with pytest.raises(ConfigError, match=name):
         Settings.from_env()
 
 

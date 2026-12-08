@@ -27,6 +27,9 @@ from notes_mcp.notes import NotesStore
 
 logger = logging.getLogger("notes_mcp.git")
 
+# Proposals are pushed only under this prefix; the tracked branch is never touched.
+PROPOSAL_PREFIX = "atlas/proposals/"
+
 # GIT_ASKPASS script: git calls it with "Username for ..." / "Password for ..."
 # prompts. Username is a fixed placeholder (GitHub PATs ignore it); password
 # comes from GIT_PASSWORD, set only on the git subprocess's environment.
@@ -38,6 +41,16 @@ case "$1" in
   *) printenv GIT_PASSWORD ;;
 esac
 """
+
+
+@dataclass(frozen=True)
+class Change:
+    """One write: how to make it, which files it touches, its commit message and author."""
+
+    mutate: Callable[[], dict[str, Any]]
+    commit_paths: Callable[[dict[str, Any]], list[str]]
+    message: Callable[[dict[str, Any]], str]
+    author: tuple[str, str] | None = None
 
 
 class GitError(Exception):
@@ -88,7 +101,9 @@ class GitOps:
             env["GIT_PASSWORD"] = self.token
         return env
 
-    def _run(self, *args: str, timeout: int = 60) -> subprocess.CompletedProcess[str]:
+    def _run(
+        self, *args: str, timeout: int = 60, env: dict[str, str] | None = None
+    ) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
             [
                 "git",
@@ -103,7 +118,7 @@ class GitOps:
             capture_output=True,
             text=True,
             timeout=timeout,
-            env=self._git_env(),
+            env={**self._git_env(), **(env or {})},
         )
 
     def head_valid(self) -> bool:
@@ -225,6 +240,55 @@ class GitOps:
             }
         )
 
+    def restore(self, paths: list[str]) -> None:
+        """Put paths back as HEAD has them; remove ones HEAD lacks, and their emptied dirs."""
+        for rel in paths:
+            if self._run("cat-file", "-e", f"HEAD:{rel}").returncode == 0:
+                self._check(self._run("checkout", "HEAD", "--", rel), "restore")
+                continue
+            target = self.repo_path / rel
+            target.unlink(missing_ok=True)
+            parent = target.parent
+            while parent != self.repo_path and parent.is_dir() and not any(parent.iterdir()):
+                parent.rmdir()
+                parent = parent.parent
+
+    def commit_to_proposal(
+        self, paths: list[str], message: str, author: tuple[str, str] | None, branch: str
+    ) -> str:
+        """Commit the working-tree state of `paths` on top of HEAD, push it as `branch`.
+
+        Built in a throwaway index, so HEAD, the tracked branch and the real
+        index never move. Only refs under PROPOSAL_PREFIX can be pushed.
+        """
+        ref = f"refs/heads/{branch}"
+        valid = self._run("check-ref-format", ref).returncode == 0
+        if not branch.startswith(PROPOSAL_PREFIX) or not valid:
+            raise GitError({"error": "git_error", "details": {"step": "branch", "branch": branch}})
+        if not self.has_remote:
+            raise GitError({"error": "proposals_need_remote"})
+        name, email = author or (self.author_name, self.author_email)
+        with tempfile.TemporaryDirectory(prefix="proposal-") as tmp:
+            index = {"GIT_INDEX_FILE": str(Path(tmp) / "index")}
+            self._check(self._run("read-tree", "HEAD", env=index), "read-tree")
+            for rel in paths:
+                blob = self._run("hash-object", "-w", "--", rel)
+                self._check(blob, "hash-object")
+                info = f"100644,{blob.stdout.strip()},{rel}"
+                self._check(
+                    self._run("update-index", "--add", "--cacheinfo", info, env=index), "index"
+                )
+            tree = self._run("write-tree", env=index)
+            self._check(tree, "write-tree")
+        ident = {"GIT_AUTHOR_NAME": name, "GIT_AUTHOR_EMAIL": email}
+        commit = self._run(
+            "commit-tree", tree.stdout.strip(), "-p", "HEAD", "-m", message, env=ident
+        )
+        self._check(commit, "commit-tree")
+        sha = commit.stdout.strip()
+        self._check(self._run("push", "origin", f"{sha}:{ref}", timeout=120), "push")
+        return sha
+
     def file_history(self, path: str, limit: int = 10) -> list[dict[str, Any]]:
         """Commits touching `path` (a file or directory), newest first.
 
@@ -276,25 +340,51 @@ class GitOps:
         return True
 
 
-def write_flow(
-    store: NotesStore,
-    git_ops: GitOps,
-    mutate: Callable[[], dict[str, Any]],
-    commit_paths: Callable[[dict[str, Any]], list[str]],
-    message: Callable[[dict[str, Any]], str],
-    author: tuple[str, str] | None = None,
-) -> dict[str, Any]:
+def write_flow(store: NotesStore, git_ops: GitOps, change: Change) -> dict[str, Any]:
     """pull → mutate → commit/push. Caller must hold the process write lock."""
     try:
         git_ops.pull()
         store.refresh_all_updated_at()
-        result = mutate()
+        result = change.mutate()
         if "error" in result:
             return result
-        git_result = git_ops.commit_and_push(commit_paths(result), message(result), author)
+        paths, message = change.commit_paths(result), change.message(result)
+        git_result = git_ops.commit_and_push(paths, message, change.author)
         return {**result, "git": git_result}
     except GitError as exc:
         # The tool-call log line only carries the status; record the git
         # stderr here so failures are diagnosable from docker logs.
         logger.warning("write failed", extra={"git_error": exc.payload})
+        return exc.payload
+
+
+def propose_flow(
+    store: NotesStore,
+    git_ops: GitOps,
+    change: Change,
+    branch: str,
+    open_pr: Callable[[str, str], dict[str, Any]],
+) -> dict[str, Any]:
+    """pull → mutate → commit to a proposal branch → restore → open a PR.
+
+    The working tree is restored whatever happens, so the tracked branch
+    never sees the change. Caller must hold the process write lock.
+    """
+    try:
+        git_ops.pull()
+        store.refresh_all_updated_at()
+        result = change.mutate()
+        if "error" in result:
+            return result
+        paths = change.commit_paths(result)
+        try:
+            sha = git_ops.commit_to_proposal(paths, change.message(result), change.author, branch)
+        finally:
+            git_ops.restore(paths)
+            for rel in paths:
+                store.invalidate_updated_at(rel)
+        pr = open_pr(branch, change.message(result))
+        return {**result, "status": "proposed", "proposal": {"branch": branch, "commit": sha, **pr}}
+    except GitError as exc:
+        logger.warning("proposal failed", extra={"git_error": exc.payload})
         return exc.payload
