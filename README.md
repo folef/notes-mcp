@@ -73,7 +73,8 @@ src/notes_mcp/
 ├── server.py      # FastMCP app, access guard, tool registration, /health
 ├── auth.py        # OAuth 2.1 provider (GitHub identity, JWTs, refresh rotation)
 ├── owner.py       # the single owner: id pinning, grants, revoke-all
-├── pages.py       # /auth/callback and its error page
+├── pages.py       # /auth/consent (consent page), /auth/callback, error pages
+├── signin.py      # sign-in window: closed unless the owner opened it
 ├── access.py      # path grants (read / write patterns)
 ├── config.py      # env loading and validation (secrets: NAME or NAME_FILE)
 ├── git_ops.py     # pull, commit, push, clone at startup, write_flow

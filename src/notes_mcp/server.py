@@ -42,6 +42,7 @@ from notes_mcp.logging import logged_tool, logger, setup_logging
 from notes_mcp.notes import NotesStore
 from notes_mcp.owner import Owner, Principal
 from notes_mcp.proposals import PullRequests, branch_name
+from notes_mcp.signin import SignInWindow
 
 VERSION = _package_version("notes-mcp")
 # Per tool call. Notes are text; anything bigger is not a note.
@@ -80,6 +81,7 @@ auth_provider = NotesOAuthProvider(
     ),
     owner=owner,
     state_dir=settings.oauth_state_dir,
+    window=SignInWindow.in_state_dir(settings.oauth_state_dir),
 )
 
 mcp = FastMCP(
