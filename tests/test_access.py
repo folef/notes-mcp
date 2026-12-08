@@ -445,3 +445,41 @@ async def test_sweep_keeps_every_tier(
             except AssertionError as exc:
                 raise AssertionError((tool.name, args)) from exc
             _reset(atlas_repo, origin, seed)
+
+
+CASE_GRANTS = Grants.build(
+    read=["**"],
+    write=["notes", "tasks", "domains/*"],
+    propose=["CLAUDE.md", "**/CLAUDE.md", "**/CLAUDE.local.md", "context", "domains/*/context.md"],
+    never=["scripts", "domains/*/commands"],
+)
+
+
+@pytest.mark.parametrize(
+    ("path", "tier"),
+    [
+        ("notes/x.md", Tier.WRITE),
+        ("notes/claude.md", Tier.PROPOSE),
+        ("notes/Claude.Local.md", Tier.PROPOSE),
+        ("domains/sportcity/Context.md", Tier.PROPOSE),
+        ("domains/sportcity/CONTEXT.MD", Tier.PROPOSE),
+        ("Context/profile.md", Tier.PROPOSE),
+        ("domains/sportcity/Commands/x.md", None),
+        ("Scripts/x.md", None),
+        ("Notes/x.md", None),  # write patterns stay exact: not a second "notes" folder
+        ("Domains/sportcity/plan.md", None),
+    ],
+)
+def test_case_variants_never_fall_through_to_the_write_tier(path: str, tier: Tier | None) -> None:
+    assert CASE_GRANTS.write_tier(path) is tier
+
+
+def test_tool_log_tells_proposals_from_direct_writes(caplog: pytest.LogCaptureFixture) -> None:
+    """The daily status counts direct, proposed and refused writes from this field."""
+    from notes_mcp.logging import _log_outcome
+
+    with caplog.at_level("INFO", logger="notes_mcp"):
+        _log_outcome("edit_note", "docs/x.md", 0.0, "r1", {"status": "proposed"})
+        _log_outcome("edit_note", "notes/x.md", 0.0, "r2", {"status": "edited"})
+        _log_outcome("edit_note", "infra/x.md", 0.0, "r3", {"error": "forbidden"})
+    assert [r.__dict__["status"] for r in caplog.records] == ["proposed", "ok", "forbidden"]

@@ -12,6 +12,11 @@ Every path has one write tier, decided in this order:
 - write: matches a write pattern; committed to the tracked branch.
 So a never pattern beats propose, and propose beats write. Writable and
 proposable paths are also readable.
+
+Never and propose patterns match without regard to case; write patterns
+match exactly. The repo is also checked out on case-insensitive file systems
+(macOS), where "Context.md" and "context.md" are one file, so a case variant
+of a protected path must not fall through to the write tier.
 """
 
 from __future__ import annotations
@@ -45,11 +50,11 @@ def _valid(path: str) -> bool:
     return bool(path) and not path.startswith("/") and all(s not in ("", ".", "..") for s in parts)
 
 
-def _matches(path: str, patterns: tuple[str, ...]) -> bool:
+def _matches(path: str, patterns: tuple[str, ...], *, any_case: bool = False) -> bool:
     if "**" in patterns:
         return True
     candidate = PurePosixPath(path)
-    return any(candidate.full_match(p) for p in patterns)
+    return any(candidate.full_match(p, case_sensitive=not any_case) for p in patterns)
 
 
 @dataclass(frozen=True)
@@ -74,9 +79,9 @@ class Grants:
         return _valid(path) and _matches(path, self.read)
 
     def write_tier(self, path: str) -> Tier | None:
-        if not _valid(path) or _matches(path, self.never):
+        if not _valid(path) or _matches(path, self.never, any_case=True):
             return None
-        if _matches(path, self.propose):
+        if _matches(path, self.propose, any_case=True):
             return Tier.PROPOSE
         if _matches(path, self.write):
             return Tier.WRITE

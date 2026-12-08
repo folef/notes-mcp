@@ -49,7 +49,10 @@ logger = logging.getLogger("notes_mcp")
 
 
 def _log_outcome(func_name: str, note_id: Any, start: float, request_id: str, result: Any) -> None:
-    status = result.get("error", "ok") if isinstance(result, dict) else "ok"
+    # "ok", "proposed" (went to a pull request instead of the tracked branch), or the error.
+    status = "ok"
+    if isinstance(result, dict):
+        status = result.get("error") or ("proposed" if result.get("status") == "proposed" else "ok")
     logger.info(
         "tool call",
         extra={
