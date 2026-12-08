@@ -16,6 +16,7 @@ proposable paths are also readable.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import PurePosixPath
@@ -26,7 +27,7 @@ class Tier(StrEnum):
     PROPOSE = "propose"
 
 
-def _expand(patterns: list[str] | tuple[str, ...]) -> tuple[str, ...]:
+def _expand(patterns: Sequence[str]) -> tuple[str, ...]:
     out: list[str] = []
     for raw in patterns:
         pattern = raw.strip().strip("/")
@@ -61,13 +62,13 @@ class Grants:
     @classmethod
     def build(
         cls,
-        read: list[str],
-        write: list[str],
-        propose: list[str] | None = None,
-        never: list[str] | None = None,
+        read: Sequence[str],
+        write: Sequence[str],
+        propose: Sequence[str] = (),
+        never: Sequence[str] = (),
     ) -> Grants:
-        w, p = _expand(write), _expand(propose or [])
-        return cls(read=_expand(read) + w + p, write=w, propose=p, never=_expand(never or []))
+        w, p = _expand(write), _expand(propose)
+        return cls(read=_expand(read) + w + p, write=w, propose=p, never=_expand(never))
 
     def can_read(self, path: str) -> bool:
         return _valid(path) and _matches(path, self.read)

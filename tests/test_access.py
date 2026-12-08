@@ -175,7 +175,7 @@ def server(atlas_repo: Path, monkeypatch: pytest.MonkeyPatch) -> ModuleType:
     import notes_mcp.server
 
     srv = importlib.reload(notes_mcp.server)
-    srv.pull_requests = FakePullRequests()
+    monkeypatch.setattr(srv, "pull_requests", FakePullRequests())
     assert srv.owner.login_github(GitHubUser(1, "alice")) == OWNER
     return srv
 

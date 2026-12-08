@@ -209,9 +209,12 @@ async def test_discovery_endpoints(app_client: httpx.AsyncClient) -> None:
     assert resp.status_code == 200
     assert resp.json()["resource"] == RESOURCE
     assert resp.json()["authorization_servers"] == [f"{ISSUER}/"]
+    # Claude only uses refresh tokens when scopes_supported lists offline_access.
+    assert "offline_access" in resp.json()["scopes_supported"]
     resp = await app_client.get("/.well-known/oauth-authorization-server")
     meta = resp.json()
     assert meta["code_challenge_methods_supported"] == ["S256"]
+    assert "offline_access" in meta["scopes_supported"]
 
 
 async def test_garbage_bearer_token_rejected(app_client: httpx.AsyncClient) -> None:

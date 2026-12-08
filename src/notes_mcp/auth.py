@@ -52,7 +52,9 @@ PENDING_STATE_TTL = 600
 # A refresh token seen again within this window is refused without revoking
 # everything: a client retrying one refresh is not an attacker.
 REFRESH_REUSE_GRACE = 30
-SCOPES = ["notes"]
+# offline_access is listed so clients (Claude among them) ask for, and use,
+# refresh tokens; without it a connector signs in again every 15 minutes.
+SCOPES = ["notes", "offline_access"]
 # DCR is unauthenticated by spec; a registration grants nothing without the
 # owner's login, so this cap only bounds state bloat. If it is ever full,
 # delete <state_dir>/clients.json and restart.
